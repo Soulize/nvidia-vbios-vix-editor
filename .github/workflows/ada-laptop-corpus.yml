@@ -1,0 +1,89 @@
+name: Ada Laptop real ROM corpus
+on:
+  push:
+    branches: ['test/ada-laptop-rom-corpus']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test public ROMs with the actual editor
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import urllib.request
+          import traceback
+          from nvidia_vbios.rom import from_bytes, normalize
+          from nvidia_vbios.rom.image import backend, metadata
+          from nvidia_vbios.rom import ada_general as general, _ada_relocation as recipe
+          
+          samples = [["ProArt-4060-backup","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/backup4060.rom"],["ProArt-4060-120W","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/4060120w.rom"],["ProArt-4070-backup","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/backup4070.rom"],["ProArt-4070-120W","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/4070120w.rom"],["AD107-4050","https://raw.githubusercontent.com/tim133891/rtx4050-vbios-guide/feb171ea8745e8a0d8efdb4a69f3ffea4ab842ff/AD107.rom"],["AD106-4070-140W","https://raw.githubusercontent.com/alex450/140W-4070-laptop-vbios/6f496a54a8e2ead1d649090156722dc6f1877139/4070laptop%20ad106%20140w%20vbios.rom"],["265613_Asus_Zephyrus_M16_GU603VI","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/265613_Asus_Zephyrus_M16_GU603VI_95.06.1D.00.19.rom"],["268423_Asus_ROG_Strix_G713","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/268423_Asus_ROG_Strix_G713_95.06.15.40.56.rom"],["271309_Asus_ROG_Strix_G814","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/271309_Asus_ROG_Strix_G814_95.06.15.00.F3.rom"],["274670_Asus_ROG_Strix_G614","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/274670_Asus_ROG_Strix_G614_95.06.15.00.F2.rom"]]
+          results = []
+          for label, url in samples:
+              result = {'sample': label, 'url': url}
+              try:
+                  with urllib.request.urlopen(url, timeout=45) as response:
+                      blob = response.read()
+                  result['source_bytes'] = len(blob)
+                  image = from_bytes(blob, label)
+                  info = metadata(image)
+                  result['pci_device'] = info['pci_device']
+                  result['versions'] = info['versions']
+                  result['gpu'] = info['architecture']['product']
+                  source = backend(image, allow_ada_mobile_efi_less=True)
+                  result['source_integrity'] = source.integrity()['valid']
+                  result['source_chains'] = len(source.chains)
+                  bank = source.override_blob()
+                  bank_parser = backend(from_bytes(bank), allow_ada_mobile_efi_less=True)
+                  images, view, _, legacy_size, pci_id, mobile = recipe.source_layout(bank, bank_parser.legacy['start'])
+                  result['logical_bytes'] = len(view)
+                  result['source_chain'] = [hex(img['type']) for img in images]
+                  result['mobile'] = mobile
+                  if not mobile:
+                      raise ValueError('sample is not a supported GeForce Ada laptop PCI ID')
+                  output = normalize(image, representation=general.REPRESENTATION)
+                  result['payload_bytes'] = len(output.blob)
+                  result['headroom_bytes'] = recipe.RECEIVER_LIMIT - len(output.blob)
+                  result['checksums'] = [sum(output.blob[img['start']:img['start'] + img['length']]) & 255
+                                         for img in recipe.walk_chain(output.blob, 0)]
+                  assert len(output.blob) <= recipe.RECEIVER_LIMIT
+                  assert all(value == 0 for value in result['checksums'])
+                  if len(view) > recipe.RECEIVER_LIMIT:
+                      pins = recipe.derive_pins(bank, bank_parser.legacy['start'])
+                      plan = recipe.plan_for(bank, pins)
+                      result['fwsec_prod_preserved'] = all(output.blob[a:b] == view[a:b]
+                                                          for a, b in (plan['fwsec']['production'], plan['fwsec']['production_entry']))
+                      assert result['fwsec_prod_preserved']
+                      result['r_low_bytes'] = plan['regions']['r_low'][1] - plan['regions']['r_low'][0]
+                      result['r_tail_bytes'] = plan['tail_copy'][1] - plan['tail_copy'][0]
+                      result['fwsec_dbg_capacity'] = plan['fwsec']['slot'][1] - plan['fwsec']['slot'][0]
+                      result['semantic_probes'] = general.semantic_probes(bank_parser, plan, output.blob)
+                  result['status'] = 'pass'
+              except Exception as exc:
+                  result['status'] = 'fail'
+                  result['error_code'] = getattr(exc, 'code', type(exc).__name__)
+                  result['error'] = str(exc)
+                  result['traceback'] = traceback.format_exc()
+              results.append(result)
+              print(json.dumps(result, ensure_ascii=True), flush=True)
+          pathlib.Path('ada-laptop-corpus-results.json').write_text(json.dumps(results, indent=2))
+          print(f"Passed {sum(row['status'] == 'pass' for row in results)}/{len(results)}")
+          
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ada-laptop-corpus-results
+          path: ada-laptop-corpus-results.json
+          if-no-files-found: error
+      - name: Check corpus results
+        run: python -c "import json, sys; rows=json.load(open('ada-laptop-corpus-results.json')); sys.exit(any(r['status'] != 'pass' for r in rows))"
