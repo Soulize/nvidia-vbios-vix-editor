@@ -32,16 +32,15 @@ def _values(item):
 def semantic_probes(source, plan, payload):
     """Compare parser readings of the source bank with the relocated payload.
 
-    The payload omits the EFI image, which the table parser requires; the source EFI
-    image is reinserted in memory only, restoring the source logical-to-file mapping.
+    Reinsert the source EFI image in memory if present, restoring the source
+    logical-to-file mapping. EFI-less mobile chains use their logical offsets directly.
     """
     start, legacy_length = plan['pins']['legacy_start'], plan['legacy_length']
     logical = payload[plan['host_skip']:]
     efi = source.efi
     efi_bytes = source.blob[efi['start']:efi['end']] if efi is not None else b''
     rebuilt = source.blob[:start] + logical[:legacy_length] + efi_bytes + logical[legacy_length:]
-    relocated = TableRom(rebuilt, '<relocated payload>', family='ada',
-                         allow_ada_mobile_efi_less=efi is None)
+    relocated = TableRom(rebuilt, '<relocated payload>', family='ada')
     result = {}
     for name in PROBES:
         try:

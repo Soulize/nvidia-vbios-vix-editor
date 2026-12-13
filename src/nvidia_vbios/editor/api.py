@@ -1436,10 +1436,8 @@ def normalize_manifest(source, result, representation, source_label):
     """Manifest of a normalize export: the source image, the exported payload and how to re-verify it."""
     note = 'Transport export only. Deployment must bind and verify the original archival board identity.'
     if representation in ('ada-relocated-v2', 'ampere-relocated-v1'):
-        recognized = 'do not' if representation == 'ada-relocated-v2' else 'may not'
-        note = ('Experimental, not hardware validated. Verified only while exporting from the source ROM; '
-                f'inspect and verify {recognized} recognize this payload, so re-run normalize on the source to '
-                're-verify. ' + note)
+        note = ('Experimental, not hardware validated. Relocation is verified while exporting from the source ROM; '
+                're-run normalize on the source to re-verify. ' + note)
     elif representation == 'turing-e0-end-v1':
         note = ('Experimental, not hardware validated. The chain ends at its last data image: the type-0x70 image '
                 'and the bytes after it are dropped and two last-image flags are set. ' + note)

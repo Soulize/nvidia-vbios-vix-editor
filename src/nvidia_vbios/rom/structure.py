@@ -364,14 +364,15 @@ def parse_bit(blob, legacy):
     return candidates[0]
 
 
-def image_chains(blob, pci, extended, *, family=None, allow_ada_mobile_efi_less=False):
+def image_chains(blob, pci, extended, *, family=None, allow_ada_mobile_efi_less=True):
     """Select contiguous legacy/EFI/data chains; all bounds come from headers.
 
     Ampere (family 'ampere') also accepts a legacy image marked last and followed
     directly by its data images (laptop and headless datacenter dumps carry no
     EFI image), and NPDS images stamped with the GA102 base ID 0x2200, which the
     GA102, GA104 and GA106 images all carry. Every data image of a chain must
-    carry the same NPDS ID.
+    carry the same NPDS ID. Ada GeForce mobile ROMs also have EFI-less source
+    chains, including NVAPI dumps and some complete SPI archives.
 
     Turing (family 'turing') accepts the same EFI-less chain. Its last data image
     is not flagged last (neither NPDS byte 0x15 nor NPDE byte 0x0a): a type-0x70
@@ -385,9 +386,9 @@ def image_chains(blob, pci, extended, *, family=None, allow_ada_mobile_efi_less=
         if legacy['vendor'] != 0x10DE or legacy['type'] != 0:
             continue
         efi = by_start.get(legacy['end'])
-        mobile_export = (allow_ada_mobile_efi_less and family == 'ada'
+        mobile_no_efi = (allow_ada_mobile_efi_less and family == 'ada'
                          and legacy['device'] in ADA_MOBILE_DEVICES)
-        if ((mobile_export or (family in ('ampere', 'turing') and legacy['last']))
+        if ((mobile_no_efi or (family in ('ampere', 'turing') and legacy['last']))
                 and efi and efi['type'] == 0xE0 and 'npds' in efi):
             images, cursor = [legacy], legacy['end']
         else:
