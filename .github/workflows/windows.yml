@@ -57,7 +57,7 @@ jobs:
           else
             VERSION=${REQUESTED_VERSION:-$source_version}
             if [ "$GITHUB_REF_NAME" = 'feature/ada-laptop-relocation' ] && [ -z "$REQUESTED_VERSION" ]; then
-              VERSION="${source_version}-ada-laptop.2"
+              VERSION="${source_version}-ada-laptop.3"
             fi
           fi
           export VERSION

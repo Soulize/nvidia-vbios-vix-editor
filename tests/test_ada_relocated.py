@@ -20,12 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def synthetic_ada_mobile(*, include_efi=True, npds_lengths=(0x6000,), logical_size=0x90000,
-                         low=0x78000, adjacent_pointer=False):
+                         low=0x78000, adjacent_pointer=False, falcon_in_tail=False):
     """A deterministic layout model of the mobile relocation regions."""
     legacy_length, prefix = 0x10000, bytes(0x200)
     last = legacy_length + sum(npds_lengths)
     vfe, after_vfe = low + 6269, low + 6269 + 28236
     tail_end = after_vfe + 50560
+    falcon = tail_end - 0x100 if falcon_in_tail else 0x17000
     view = bytearray(b'\xff' * logical_size)
 
     def image_header(at, length, kind, final=False):
@@ -59,7 +60,7 @@ def synthetic_ada_mobile(*, include_efi=True, npds_lengths=(0x6000,), logical_si
     view[0x8000:0xF000] = bytes(0x7000)
     for at, value in ((0x705, 0x8000), (0x709, 0x8010), (0x404, low - 0x200),
                       (0x408, low), (0x420, vfe), (0x428, after_vfe),
-                      (0x4C8, after_vfe + 0x20), (0x4E8, vfe - 0x10), (0x800, 0x17000)):
+                      (0x4C8, after_vfe + 0x20), (0x4E8, vfe - 0x10), (0x800, falcon)):
         struct.pack_into('<I', view, at, value)
     # Bound the last Falcon descriptor before any intermediate image checksum.
     struct.pack_into('<I', view, 0x40C, 0x32000)
@@ -71,9 +72,9 @@ def synthetic_ada_mobile(*, include_efi=True, npds_lengths=(0x6000,), logical_si
     view[vfe:after_vfe] = b'\x22' * (after_vfe - vfe)
     view[vfe:vfe + 8] = bytes((0x30, 11, 0x19, 0, 0x19, 0, 0, 0))
     view[after_vfe:tail_end] = b'\x33' * (tail_end - after_vfe)
-    view[0x17000:0x17006] = bytes((1, 6, 6, 3, 0, 0))
+    view[falcon:falcon + 6] = bytes((1, 6, 6, 3, 0, 0))
     for index, (app, addr) in enumerate(((1, 0x18000), (0x45, 0x20000), (0x85, 0x31000))):
-        struct.pack_into('<BBI', view, 0x17006 + 6 * index, app, 0, addr)
+        struct.pack_into('<BBI', view, falcon + 6 + 6 * index, app, 0, addr)
     view[0x20000:0x31000] = b'\xa5' * 0x11000
     struct.pack_into('<II', view, 0x20000, 0x301, 0x10000)
     view[0x31000:0x32000] = b'\x42' * 0x1000
@@ -116,6 +117,23 @@ class RelocationScopeTests(unittest.TestCase):
         self.assertEqual(payload[0x17012:0x17018], plan['view'][0x17012:0x17018])
         self.assertEqual(payload[0x31000:0x32000], plan['view'][0x31000:0x32000])
         self.assertEqual(recipe.u32(payload, 0x428), 0x20000)
+        self.assertTrue(proof['checksums_zero'])
+
+    def test_mobile_moves_falcon_table_and_clears_relocated_debug_entry(self):
+        bank = synthetic_ada_mobile(falcon_in_tail=True)
+        pins = recipe.derive_pins(bank, 0x200)
+        plan = recipe.plan_for(bank, pins)
+        payload = recipe.render(plan, bank)
+        proof = recipe.verify_payload(bank, payload, pins)
+        fwsec = plan['fwsec']
+        original = recipe.u32(plan['view'], plan['tokens']['p']['data'])
+        expected = pins['dest_tail'] + original - plan['regions']['r_tail'][0]
+        self.assertEqual(recipe.u32(payload, plan['tokens']['p']['data']), expected)
+        self.assertEqual(payload[expected + 12:expected + 18], bytes(6))
+        self.assertEqual(payload[expected + 18:expected + 24],
+                         plan['view'][original + 18:original + 24])
+        self.assertEqual(payload[0x31000:0x32000], plan['view'][0x31000:0x32000])
+        self.assertEqual(fwsec['table_out'][0], expected)
         self.assertTrue(proof['checksums_zero'])
 
     def test_mobile_export_accepts_efi_less_and_additional_npds_images(self):
