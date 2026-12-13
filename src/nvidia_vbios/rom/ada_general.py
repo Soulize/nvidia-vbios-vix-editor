@@ -38,9 +38,10 @@ def semantic_probes(source, plan, payload):
     start, legacy_length = plan['pins']['legacy_start'], plan['legacy_length']
     logical = payload[plan['host_skip']:]
     efi = source.efi
-    rebuilt = (source.blob[:start] + logical[:legacy_length] + source.blob[efi['start']:efi['end']]
-               + logical[legacy_length:])
-    relocated = TableRom(rebuilt, '<relocated payload>', family='ada')
+    efi_bytes = source.blob[efi['start']:efi['end']] if efi is not None else b''
+    rebuilt = source.blob[:start] + logical[:legacy_length] + efi_bytes + logical[legacy_length:]
+    relocated = TableRom(rebuilt, '<relocated payload>', family='ada',
+                         allow_ada_mobile_efi_less=efi is None)
     result = {}
     for name in PROBES:
         try:
@@ -60,10 +61,27 @@ def relocate(bank_parser):
     if bank_parser.family != 'ada':
         raise VbiosError('UNREVIEWED_RELOCATION_SOURCE', 'Ada relocation applies only to Ada images')
     try:
-        pins = recipe.derive_pins(bank, bank_parser.legacy['start'])
-        plan = recipe.plan_for(bank, pins)
-        payload = recipe.render(plan, bank)
-        proof = recipe.verify_payload(bank, payload, pins)
+        legacy_start = bank_parser.legacy['start']
+        images, view, _, legacy_length, pci_id, mobile = recipe.source_layout(bank, legacy_start)
+        if mobile and len(view) <= GSP_LIMIT:
+            # Like the reference implementation, keep an already fitting mobile
+            # chain intact; no firmware slot needs to be reclaimed.
+            logical_images = recipe.walk_chain(view, 0)
+            if ([(image['type'], image['length']) for image in logical_images] !=
+                    [(image['type'], image['length']) for image in images if image['type'] != 3]
+                    or any(sum(view[image['start']:image['start'] + image['length']]) & 0xFF
+                           for image in logical_images)
+                    or recipe.host_parser(view, pci_id) != 0):
+                raise recipe.RelocationError('invalid EFI-stripped mobile image chain')
+            payload = view
+            plan = dict(pins={'legacy_start': legacy_start}, legacy_length=legacy_length, host_skip=0)
+            proof = dict(host_parser_skip=0, gsp_bytes=len(payload), checksums_zero=True,
+                         fwsec_dbg_reclaimed=False)
+        else:
+            pins = recipe.derive_pins(bank, legacy_start)
+            plan = recipe.plan_for(bank, pins)
+            payload = recipe.render(plan, bank)
+            proof = recipe.verify_payload(bank, payload, pins)
         proof['semantic_probes'] = semantic_probes(bank_parser, plan, payload)
     except recipe.LaptopDoesNotFit as exc:
         raise VbiosError('RELOCATION_DOES_NOT_FIT',

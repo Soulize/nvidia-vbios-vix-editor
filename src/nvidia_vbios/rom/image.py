@@ -69,7 +69,7 @@ def metadata(image):
                 pci_images=pci, npds_images=extended, architecture=arch, diagnostics=issues)
 
 
-def backend(image, *, require_scope=True):
+def backend(image, *, require_scope=True, allow_ada_mobile_efi_less=False):
     info = metadata(image)
     arch = info['architecture']
     if info['diagnostics']:
@@ -82,7 +82,8 @@ def backend(image, *, require_scope=True):
     if arch['family'] == 'blackwell-gb20x':
         return BlackwellRom(image.blob, image.name)
     if arch['family'] in ('ada', 'ampere', 'turing'):
-        return TableRom(image.blob, image.name, family=arch['family'])
+        return TableRom(image.blob, image.name, family=arch['family'],
+                        allow_ada_mobile_efi_less=allow_ada_mobile_efi_less)
     raise FormatError('no supported parser for this architecture')
 
 
@@ -152,7 +153,8 @@ def normalize(image, *, representation=None):
         raise VbiosError('UNKNOWN_REPRESENTATION', 'unrecognized override representation')
     if recognize_payload(image.blob) is not None:
         return image
-    parser = backend(image)
+    allow_mobile_efi_less = representation == ada_general.REPRESENTATION
+    parser = backend(image, allow_ada_mobile_efi_less=allow_mobile_efi_less)
     if not parser.integrity()['valid']:
         raise VbiosError('INTEGRITY_FAILED', 'source integrity failed before normalization')
     if isinstance(parser, BlackwellRom):
@@ -161,7 +163,7 @@ def normalize(image, *, representation=None):
         return image
     payload = parser.override_blob()
     result = BiosImage(payload, '<normalized>', image.source_sha256, image.source_path)
-    rebuilt = backend(result)
+    rebuilt = backend(result, allow_ada_mobile_efi_less=allow_mobile_efi_less)
     if not rebuilt.integrity()['valid'] or rebuilt.legacy['device'] != parser.legacy['device']:
         raise VbiosError('INTEGRITY_FAILED', 'normalized chain lost integrity or PCI identity')
     if representation == REPRESENTATION:

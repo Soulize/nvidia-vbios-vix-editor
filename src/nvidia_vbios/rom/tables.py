@@ -279,13 +279,14 @@ RUNTIME_LIMIT_FAMILIES = ('turing', 'ampere')
 
 
 class TableRom:
-    def __init__(self, blob, name='<memory>', *, family='ada'):
+    def __init__(self, blob, name='<memory>', *, family='ada', allow_ada_mobile_efi_less=False):
         self.family = family
         self.blob, self.name = bytes(blob), str(name)
         self.pci_images, self.extended_images, issues = scan_images(self.blob)
         if issues:
             raise FormatError('invalid image boundaries', details={'issues': issues})
-        self.chains = image_chains(self.blob, self.pci_images, self.extended_images, family=family)
+        self.chains = image_chains(self.blob, self.pci_images, self.extended_images, family=family,
+                                   allow_ada_mobile_efi_less=allow_ada_mobile_efi_less)
         if not self.chains:
             raise FormatError('no complete NVIDIA PCI/NPDS image chain')
         identities = {(c[0]['vendor'], c[0]['device']) for c in self.chains}

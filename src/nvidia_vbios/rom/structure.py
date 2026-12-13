@@ -2,6 +2,7 @@
 import math
 import struct
 from .errors import FormatError
+from ._ada_relocation import ADA_MOBILE_DEVICES
 
 # Quadratic coefficients below this are float residue (corpus: at most 5e-9; real slopes are 35 and up).
 VFE_RESIDUE = 1e-6
@@ -363,7 +364,7 @@ def parse_bit(blob, legacy):
     return candidates[0]
 
 
-def image_chains(blob, pci, extended, *, family=None):
+def image_chains(blob, pci, extended, *, family=None, allow_ada_mobile_efi_less=False):
     """Select contiguous legacy/EFI/data chains; all bounds come from headers.
 
     Ampere (family 'ampere') also accepts a legacy image marked last and followed
@@ -384,7 +385,10 @@ def image_chains(blob, pci, extended, *, family=None):
         if legacy['vendor'] != 0x10DE or legacy['type'] != 0:
             continue
         efi = by_start.get(legacy['end'])
-        if family in ('ampere', 'turing') and legacy['last'] and efi and efi['type'] == 0xE0 and 'npds' in efi:
+        mobile_export = (allow_ada_mobile_efi_less and family == 'ada'
+                         and legacy['device'] in ADA_MOBILE_DEVICES)
+        if ((mobile_export or (family in ('ampere', 'turing') and legacy['last']))
+                and efi and efi['type'] == 0xE0 and 'npds' in efi):
             images, cursor = [legacy], legacy['end']
         else:
             if not efi or efi['type'] != 3 or 'pcir' not in efi:

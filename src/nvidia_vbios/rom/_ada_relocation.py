@@ -87,7 +87,7 @@ def u32(b, at):
     return struct.unpack_from('<I', b, at)[0]
 
 
-def walk_chain(bank, start=LEGACY_START):
+def walk_chain(bank, start=LEGACY_START, *, source=False):
     """Follow PCIR/NPDS images and NPDE lengths/last flags like the host loader."""
     images, at = [], start
     while True:
@@ -112,7 +112,10 @@ def walk_chain(bank, start=LEGACY_START):
         images.append(dict(start=at, length=blocks * 512, type=bank[ds + 0x14], sig=sig,
                            ds=ds, npde=npde, last=last))
         at += blocks * 512
-        if last:
+        # A source mobile GOP can mark itself last even though NPDS images follow.
+        mobile_gop = (source and images[-1]['type'] == 3
+                      and u32(bank, images[0]['ds'] + 4) >> 16 in ADA_MOBILE_DEVICES)
+        if last and not mobile_gop:
             return images
 
 
@@ -130,6 +133,34 @@ def logical_view(bank, images):
     view = bank[legacy['start']:legacy['start'] + legacy['length']]
     view += bank[ext[0]['start']:ext[-1]['start'] + ext[-1]['length']]
     return bytes(view), bias, legacy['length']
+
+
+def source_layout(bank, legacy_start):
+    """Return a source chain and its EFI-stripped logical address space."""
+    images = walk_chain(bank, legacy_start, source=True)
+    pci_id = u32(bank, images[0]['ds'] + 4)
+    if pci_id & 0xFFFF != 0x10DE:
+        raise RelocationError('legacy image is not an NVIDIA image')
+    mobile = pci_id >> 16 in ADA_MOBILE_DEVICES
+    types = [image['type'] for image in images]
+    if mobile:
+        expansions = images[2:] if types[1:2] == [3] else images[1:]
+        if (not 2 <= len(expansions) <= 7
+                or any(image['type'] != 0xE0 or image['sig'] != 0x4E56 for image in expansions)):
+            raise RelocationError('expected legacy, optional EFI and two or more NVIDIA NPDS images')
+    elif types != CHAIN_TYPES:
+        raise RelocationError('chain is not legacy + EFI + two NPDS images')
+    view, bias, legacy_length = logical_view(bank, images)
+    return images, view, bias, legacy_length, pci_id, mobile
+
+
+def image_body_bounds(view, image):
+    """Bound image data by its actual ROM, PCI/NPDS and NPDE headers and checksum."""
+    ds, npde = image['ds'], image['npde']
+    body = max(image['start'] + 0x1A, ds + max(0x18, u16(view, ds + 0x0A)))
+    if npde is not None:
+        body = max(body, npde + max(0x0B, u16(view, npde + 6)))
+    return body, image['start'] + image['length'] - 1
 
 
 def parse_bit(view, legacy_length):
@@ -351,14 +382,8 @@ def derive_pins(bank, legacy_start):
     DEST_ALIGN boundary, and the copied tail padding is limited to the 0xFF bytes
     present before the image checksum. There is no scan digest or value probe.
     """
-    images = walk_chain(bank, legacy_start)
-    if [i['type'] for i in images] != CHAIN_TYPES:
-        raise RelocationError('chain is not legacy + EFI + two NPDS images')
-    view, _, legacy_length = logical_view(bank, images)
-    pci_id = u32(bank, images[0]['ds'] + 4)
-    if pci_id & 0xFFFF != 0x10DE:
-        raise RelocationError('legacy image is not an NVIDIA image')
-    mobile = pci_id >> 16 in ADA_MOBILE_DEVICES and len(view) > RECEIVER_LIMIT
+    _, view, _, legacy_length, pci_id, mobile = source_layout(bank, legacy_start)
+    mobile = mobile and len(view) > RECEIVER_LIMIT
     _, tokens = parse_bit(view, legacy_length)
     sites = pointer_sites(tokens, legacy_length if mobile else None)
     regions = derive_regions(view, tokens)
@@ -451,10 +476,11 @@ def plan_for(bank, pins=None):
     """
     if pins is None:
         pins = reviewed_pins(bank)
-    images = walk_chain(bank, pins['legacy_start'])
-    if [i['type'] for i in images] != CHAIN_TYPES:
-        raise RelocationError('chain is not legacy + EFI + two NPDS images')
-    view, bias, legacy_length = logical_view(bank, images)
+    images, view, bias, legacy_length, _, _ = source_layout(bank, pins['legacy_start'])
+    logical_images = walk_chain(view, 0)
+    if [(image['type'], image['length']) for image in logical_images] != [
+            (image['type'], image['length']) for image in images if image['type'] != 3]:
+        raise RelocationError('EFI-stripped image chain differs from the source chain')
     bit_at, tokens = parse_bit(view, legacy_length)
     mobile = pins.get('mobile', False)
     sites = pointer_sites(tokens, legacy_length if mobile else None)
@@ -486,19 +512,24 @@ def plan_for(bank, pins=None):
         raise RelocationError('legacy data area is not zero-filled')
     if any(b != 0xFF for b in view[regions['r_tail'][1]:tail[1]]):
         raise RelocationError('copied tail padding is not 0xFF')
-    last = images[-1]
-    last_logical = len(view) - last['length']           # start of the final NPDS image
+    last = logical_images[-1]
+    last_logical = last['start']
+    if last['npde'] is None:
+        raise RelocationError('final NPDS image lacks an NPDE header')
     vfe_end = low[0] + (vfe[1] - vfe[0])
     new_end = last_logical + -(-(vfe_end + 1 - last_logical) // 512) * 512
     if new_end > RECEIVER_LIMIT:
         raise DoesNotFit(f'relocated chain still exceeds the receiver: {new_end:#x}')
     if fwsec is not None:
-        if not last_logical < low[0] < vfe_end < new_end <= len(view):
+        last_body, _ = image_body_bounds(view, last)
+        if not last_body <= low[0] < vfe_end < new_end <= len(view):
             raise RelocationError('invalid relocated final NPDS boundaries')
-        # The reviewed mobile layout retains the first NPDS directory image.
+        # The debug slot and its directory entry may be in any retained image.
+        # Neither may overwrite an image header, checksum or relocated VFE data.
+        bodies = [image_body_bounds(view, image) for image in logical_images]
         for start, end in (fwsec['slot'], fwsec['entry']):
-            if not (0 <= start < end < legacy_length or last_logical < start < end <= low[0]):
-                raise RelocationError('FWSEC_DBG destination crosses a retained image boundary')
+            if not any(body <= start < end <= min(limit, low[0]) for body, limit in bodies):
+                raise RelocationError('FWSEC_DBG destination overlaps an image boundary or metadata')
 
     moved = (low[0], regions['r_tail'][1])
     scan = classify(view, sites, tokens, scan_references(view, sites, *moved), regions,
@@ -509,7 +540,7 @@ def plan_for(bank, pins=None):
         raise RelocationError('reference scan differs from the reviewed result')
     audit_windows = (windows[0], fwsec['slot']) if fwsec is not None else windows
     general = (general_checks(view, tokens, sites, regions, scan['ucode_area'], legacy_length,
-                              images[2]['length'], audit_windows,
+                              logical_images[1]['length'], audit_windows,
                               fwsec['descriptors'] if fwsec is not None else None)
                if pins['general'] else None)
     updates, labels = {}, {}
@@ -519,15 +550,19 @@ def plan_for(bank, pins=None):
         if old and moved_to != old:
             updates[site], labels[site] = moved_to, name
     probes = pins['probes'] or (None, None)
+    checksum_ranges = [(image['start'], image['start'] + image['length'])
+                       for image in logical_images[:-1]] + [(last_logical, new_end)]
+    if fwsec is None:
+        checksum_ranges = [checksum_ranges[0], checksum_ranges[-1]]
     return dict(digest=hashlib.sha256(bank).hexdigest(), label=pins['label'], pins=pins,
                 tgp_expected=probes[0], rel_expected=probes[1],
                 images=images, view=view, bias=bias, legacy_length=legacy_length, bit_at=bit_at,
                 tokens=tokens, sites=sites, regions=regions, scan=scan, general=general, tail_copy=tail,
                 vfe_end=vfe_end, last_logical=last_logical, new_end=new_end,
-                npds_length=images[2]['length'], blocks=(new_end - last_logical) // 512,
+                npds_length=logical_images[1]['length'], blocks=(new_end - last_logical) // 512,
                 fwsec=fwsec, host_skip=0 if fwsec is not None else pins['legacy_start'],
-                ds=last['ds'] - last['start'] + last_logical,
-                npde=last['npde'] - last['start'] + last_logical,
+                logical_images=logical_images, checksum_ranges=checksum_ranges,
+                ds=last['ds'], npde=last['npde'],
                 updates=updates, labels=labels)
 
 
@@ -554,7 +589,7 @@ def render(plan, bank):
     # Final NPDS image lengths: PCI data structure and PCI data extension.
     struct.pack_into('<H', new, plan['ds'] + 0x10, plan['blocks'])
     struct.pack_into('<H', new, plan['npde'] + 0x08, plan['blocks'])
-    for start, end in ((0, plan['legacy_length']), (plan['last_logical'], plan['new_end'])):
+    for start, end in plan['checksum_ranges']:
         new[end - 1] = 0
         new[end - 1] = (-sum(new[start:end])) & 0xFF
     return bank[:plan['host_skip']] + bytes(new)
@@ -581,7 +616,7 @@ def verify_payload(bank, payload, pins=None):
         fixed[field], fixed[field + 1] = plan['blocks'] & 0xFF, plan['blocks'] >> 8
     if fwsec is not None:
         fixed.update((site, 0) for site in range(*fwsec['entry']))
-    checksum_bytes = {legacy_length - 1, new_end - 1}       # validated by the image sums below
+    checksum_bytes = {end - 1 for _, end in plan['checksum_ranges']}  # validated by the image sums below
     low_dest = (pins['dest_low'], pins['dest_low'] + low[1] - low[0])
     tail_dest = (pins['dest_tail'], pins['dest_tail'] + tail[1] - tail[0])
     bad = []
@@ -609,9 +644,9 @@ def verify_payload(bank, payload, pins=None):
                               f'{[hex(i) for i in bad[:8]]}')
 
     images = walk_chain(payload, legacy_start)
-    npds_length = plan['npds_length']                       # 0x6000 on the reviewed input
-    if [(i['type'], i['length']) for i in images] != [(0x00, legacy_length), (0xE0, npds_length),
-                                                     (0xE0, new_end - plan['last_logical'])]:
+    expected_chain = [(image['type'], image['length']) for image in plan['logical_images'][:-1]]
+    expected_chain.append((0xE0, new_end - plan['last_logical']))
+    if [(i['type'], i['length']) for i in images] != expected_chain:
         raise RelocationError('relocated chain shape is wrong')
     view2, bias, _ = logical_view(payload, images)
     if bias != 0 or view2 != new:
@@ -623,12 +658,14 @@ def verify_payload(bank, payload, pins=None):
         raise RelocationError('host loader parser rejects the payload')
     if new.count(b'\xff\xb8BIT\x00') != 1:
         raise RelocationError('BIT signature is not unique')
-    fake, tolerated = unexpected_signatures(view, new, (legacy_length, legacy_length + npds_length),
-                                            pins['general'])
+    image_starts = tuple(image['start'] for image in plan['logical_images'][1:])
+    fake, tolerated = unexpected_signatures(view, new, image_starts, pins['general'])
     if fake:
         raise RelocationError(f'unexpected image signatures at {fake}')
-    # Every pointer field resolves to identical bytes: to the end of a moved region,
-    # or a bounded window for structures that stay in place.
+    # Check every pointer's address and every moved region's bytes. On mobile,
+    # unchanged data is already covered by byte accounting and semantic probes;
+    # a fixed 256-byte read can extend into another table or modified metadata.
+    # Preserve the original reviewed desktop verification.
     moved_lo, moved_hi = low[0], plan['regions']['r_tail'][1]
     ends = sorted({x for pair in plan['regions'].values() for x in pair})
     checked = 0
@@ -636,16 +673,14 @@ def verify_payload(bank, payload, pins=None):
         old = u32(view, site)
         if not old:
             continue
-        span = (next(e for e in ends if e > old) - old) if moved_lo <= old < moved_hi else 0x100
         target = u32(new, site)
+        if target != plan['updates'].get(site, old):
+            raise RelocationError(f'pointer at {site:#x} does not have the expected address')
+        if fwsec is not None and not moved_lo <= old < moved_hi:
+            checked += 1
+            continue
+        span = (next(e for e in ends if e > old) - old) if moved_lo <= old < moved_hi else 0x100
         expected = view[old:old + span]
-        if fwsec is not None:
-            # BIT[p] still addresses the Falcon table, with the intentionally
-            # removed debug entry zeroed. All other referenced bytes must match.
-            entry0, entry1 = fwsec['entry']
-            start, end = max(old, entry0), min(old + len(expected), entry1)
-            if start < end:
-                expected = (expected[:start - old] + bytes(end - start) + expected[end - old:])
         if new[target:target + span] != expected:
             raise RelocationError(f'pointer at {site:#x} does not resolve to the expected bytes')
         checked += 1
