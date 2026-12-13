@@ -11,11 +11,12 @@ on:
         required: false
   push:
     tags: ['v*']
+    branches: ['feature/ada-laptop-relocation']
 permissions:
   contents: read
 jobs:
   build:
-    if: github.actor == github.repository_owner
+    if: github.actor == github.repository_owner || (github.repository == 'Soulize/nvidia-vbios-vix-editor' && github.event_name == 'push' && github.ref == 'refs/heads/feature/ada-laptop-relocation')
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -55,6 +56,9 @@ jobs:
             fi
           else
             VERSION=${REQUESTED_VERSION:-$source_version}
+            if [ "$GITHUB_REF_NAME" = 'feature/ada-laptop-relocation' ] && [ -z "$REQUESTED_VERSION" ]; then
+              VERSION="${source_version}-ada-laptop.1"
+            fi
           fi
           export VERSION
           PATH="$PWD/zig/ziglang:$PATH" tools/release/build-windows.sh
