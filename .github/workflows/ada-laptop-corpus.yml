@@ -29,6 +29,46 @@ jobs:
           from nvidia_vbios.rom.image import backend, metadata
           from nvidia_vbios.rom import ada_general as general, _ada_relocation as recipe
           
+          import ctypes
+          import subprocess
+          reference_url = 'https://raw.githubusercontent.com/SimphiweGithub/Nvidia-RTX-Mobile-210MHz-Fix/2bc5e2d5417c2a728617991dab2084d29608ef39/dell-210mhz-toolkit/src/dell_nv_210mhz_fix.c'
+          with urllib.request.urlopen(reference_url, timeout=45) as response:
+              original = response.read().decode()
+          helpers = original[original.index('static uint16_t rd_u16('):original.index('/* ---------------- Dynamic Ampere VBIOS Analyzer')]
+          section = original[original.index('/* ---------------- Universal <= 512 KiB Ada Mobile Relocator'):original.index('static int patch_and_relocate_vbios(')]
+          wrapper = '''
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #define MAX_REG_VBIOS_SIZE 0x80000u
+          typedef struct { size_t legacy_base, legacy_len, bit_offset; } vbios_analysis_t;
+          ''' + helpers + section + '''
+          int reference_relocate(const uint8_t *raw, size_t raw_len, size_t legacy_len, size_t bit_offset,
+                                 uint8_t *output, size_t *output_len, char *err, size_t err_size) {
+              vbios_analysis_t info = {0, legacy_len, bit_offset};
+              uint8_t *buffer = NULL;
+              int result = relocate_ada_mobile_to_512k(raw, raw_len, &info, &buffer, output_len, err, err_size);
+              if (result) memcpy(output, buffer, *output_len);
+              free(buffer);
+              return result;
+          }
+          '''
+          pathlib.Path('/tmp/ada_reference.c').write_text(wrapper)
+          subprocess.run(['cc', '-O2', '-shared', '-fPIC', '/tmp/ada_reference.c', '-o', '/tmp/ada_reference.so'], check=True)
+          reference = ctypes.CDLL('/tmp/ada_reference.so').reference_relocate
+          reference.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+          reference.restype = ctypes.c_int
+          def reference_output(view, legacy_size):
+              bit_offset, _ = recipe.parse_bit(view, legacy_size)
+              buffer = ctypes.create_string_buffer(recipe.RECEIVER_LIMIT)
+              length = ctypes.c_size_t()
+              error = ctypes.create_string_buffer(1024)
+              if not reference(ctypes.c_char_p(view), len(view), legacy_size, bit_offset, buffer, ctypes.byref(length), error, len(error)):
+                  raise ValueError('reference C refused: ' + error.value.decode())
+              return buffer.raw[:length.value]
+          
           samples = [["ProArt-4060-backup","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/backup4060.rom"],["ProArt-4060-120W","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/4060120w.rom"],["ProArt-4070-backup","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/backup4070.rom"],["ProArt-4070-120W","https://raw.githubusercontent.com/Bethtentacles/Maxing-out-ProArt-px13-performance-/071800ae8741f259ff88c4b4d5e6e284460973d4/NVflash/4070120w.rom"],["AD107-4050","https://raw.githubusercontent.com/tim133891/rtx4050-vbios-guide/feb171ea8745e8a0d8efdb4a69f3ffea4ab842ff/AD107.rom"],["AD106-4070-140W","https://raw.githubusercontent.com/alex450/140W-4070-laptop-vbios/6f496a54a8e2ead1d649090156722dc6f1877139/4070laptop%20ad106%20140w%20vbios.rom"],["265613_Asus_Zephyrus_M16_GU603VI","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/265613_Asus_Zephyrus_M16_GU603VI_95.06.1D.00.19.rom"],["268423_Asus_ROG_Strix_G713","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/268423_Asus_ROG_Strix_G713_95.06.15.40.56.rom"],["271309_Asus_ROG_Strix_G814","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/271309_Asus_ROG_Strix_G814_95.06.15.00.F3.rom"],["274670_Asus_ROG_Strix_G614","https://raw.githubusercontent.com/StellaryToucher/asus-gu604vi-vbios-unlock/a54cb5a68b64a3bb3c25214e80e7c8290d22aaf8/vbios/274670_Asus_ROG_Strix_G614_95.06.15.00.F2.rom"]]
           results = []
           for label, url in samples:
@@ -78,6 +118,13 @@ jobs:
                       result['r_tail_bytes'] = plan['tail_copy'][1] - plan['tail_copy'][0]
                       result['fwsec_dbg_capacity'] = plan['fwsec']['slot'][1] - plan['fwsec']['slot'][0]
                       result['semantic_probes'] = general.semantic_probes(bank_parser, plan, output.blob)
+                      original_output = reference_output(view, legacy_size)
+                      result['reference_c_bytes'] = len(original_output)
+                      result['reference_c_identical'] = original_output == output.blob
+                      if original_output != output.blob:
+                          first_diff = next((offset for offset, (a, b) in enumerate(zip(original_output, output.blob)) if a != b), None)
+                          result['reference_first_diff'] = first_diff
+                          raise ValueError('output differs from original C relocator')
                   result['status'] = 'pass'
               except Exception as exc:
                   result['status'] = 'fail'
