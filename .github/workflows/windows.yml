@@ -1,7 +1,7 @@
 # Windows release build: nvbios-gui.exe and nvbios.exe (MSYS2 UCRT64 Python, Nuitka 4, Zig).
-# Only the repository owner starts it: Run workflow, or a pushed vX.Y.Z tag that must match the
-# source version. Pull requests, forks included, get the tests workflow instead. The token is
-# read-only and no secret is used; the programs are a workflow artifact, never published from here.
+# Builds run on owner dispatches, version tags and the Ada Laptop feature branch.
+# The token is read-only and no secret is used; the programs are a workflow artifact,
+# never published from here.
 name: windows-release
 on:
   workflow_dispatch:
@@ -57,7 +57,7 @@ jobs:
           else
             VERSION=${REQUESTED_VERSION:-$source_version}
             if [ "$GITHUB_REF_NAME" = 'feature/ada-laptop-relocation' ] && [ -z "$REQUESTED_VERSION" ]; then
-              VERSION="${source_version}-ada-laptop.1"
+              VERSION="${source_version}-ada-laptop.2"
             fi
           fi
           export VERSION
