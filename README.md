@@ -136,8 +136,12 @@ they are copied as stored numbers, so check that this board's hardware can take 
   need a relocated payload: saving an edited Ada or Ampere copy in the editor window also saves it as
   `<name>-loader.bin`. From the command line:
   `nvbios normalize edited.rom payload.bin --representation ada-relocated-v2` (Ada desktop and
-  workstation) or `--representation ampere-relocated-v1` (Ampere GA102–GA107). Both are experimental;
-  so far they have been loaded on an RTX 4090 and an RTX A2000. Turing payloads fit without relocation:
+  workstation, plus experimental GeForce RTX 40 Laptop layouts) or `--representation ampere-relocated-v1`
+  (Ampere GA102–GA107). Desktop payloads have been loaded on an RTX 4090 and an RTX A2000.
+  The laptop path derives its FWSEC_DBG (0x45) destination from BIT[p], preserves FWSEC_PROD (0x85),
+  and exports a complete payload at or below 512 KiB, without the IFR prefix or EFI image.
+  The experimental relocation is based on [SimphiweGithub's v2.3-ada-exp](https://github.com/SimphiweGithub/Nvidia-RTX-Mobile-210MHz-Fix/commit/2bc5e2d5417c2a728617991dab2084d29608ef39);
+  driver acceptance on laptop hardware is still unverified. Turing payloads fit without relocation:
   saving an edited Turing copy saves `<name>-loader.bin` (load it first) and `<name>-loader-e0end.bin`
   (`--representation turing-e0-end-v1`, to try if the first does not apply the edit); both have loaded
   on an RTX 2080 Ti through the Windows loader.

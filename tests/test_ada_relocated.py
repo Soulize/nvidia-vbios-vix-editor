@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,100 @@ from nvidia_vbios.rom import ada_relocated as A, ada_general as G, _ada_relocati
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def synthetic_ada_mobile():
+    """A deterministic layout model of the mobile relocation regions."""
+    legacy_length, npds_length, prefix = 0x10000, 0x6000, bytes(0x200)
+    last = legacy_length + npds_length
+    low, vfe, after_vfe = 0x78000, 0x78000 + 6269, 0x78000 + 6269 + 28236
+    tail_end = after_vfe + 50560
+    view = bytearray(b'\xff' * 0x90000)
+
+    def image_header(at, length, kind, final=False):
+        sig = 0xAA55 if kind in (0, 3) else 0x4E56
+        struct.pack_into('<H', view, at, sig)
+        struct.pack_into('<H', view, at + 0x18, 0x40)
+        ds = at + 0x40
+        view[ds:ds + 4] = b'PCIR' if sig == 0xAA55 else b'NPDS'
+        struct.pack_into('<I', view, ds + 4, 0x282010DE)
+        struct.pack_into('<H', view, ds + 0x0A, 0x18)
+        struct.pack_into('<H', view, ds + 0x10, length // 512)
+        view[ds + 0x14:ds + 0x16] = bytes((kind, 0x80 if final else 0))
+        view[ds + 0x20:ds + 0x24] = b'NPDE'
+        struct.pack_into('<HHH', view, ds + 0x24, 0x100, 0x0B, length // 512)
+        view[ds + 0x2A] = 0x80 if final else 0
+
+    image_header(0, legacy_length, 0)
+    image_header(legacy_length, npds_length, 0xE0)
+    image_header(last, len(view) - last, 0xE0, True)
+    view[0x200:0x20C] = b'\xff\xb8BIT\x00\x00\x00\x0c\x06\x05\x00'
+    for index, (tid, data, size) in enumerate((('P', 0x400, 252), ('C', 0x600, 44),
+                                               ('M', 0x700, 41), ('p', 0x800, 4),
+                                               ('i', 0x900, 110))):
+        struct.pack_into('<BBHH', view, 0x20C + index * 6, ord(tid), 2, size, data)
+        view[data:data + size] = bytes(size)
+    view[0x8000:0xF000] = bytes(0x7000)
+    for at, value in ((0x705, 0x8000), (0x709, 0x8010), (0x404, low - 0x200),
+                      (0x408, low), (0x420, vfe), (0x428, after_vfe),
+                      (0x4C8, after_vfe + 0x20), (0x4E8, vfe - 0x10), (0x800, 0x17000)):
+        struct.pack_into('<I', view, at, value)
+    view[low - 0x200:low - 0x200 + 6] = bytes((0x11, 12, 100, 0, 0, 5))
+    view[low:vfe] = b'\x11' * (vfe - low)
+    view[vfe - 0x10:vfe - 0x0C] = bytes((0x10, 0x10, 0, 0))
+    view[vfe:after_vfe] = b'\x22' * (after_vfe - vfe)
+    view[vfe:vfe + 8] = bytes((0x30, 11, 0x19, 0, 0x19, 0, 0, 0))
+    view[after_vfe:tail_end] = b'\x33' * (tail_end - after_vfe)
+    view[0x17000:0x17006] = bytes((1, 6, 6, 3, 0, 0))
+    for index, (app, addr) in enumerate(((1, 0x18000), (0x45, 0x20000), (0x85, 0x31000))):
+        struct.pack_into('<BBI', view, 0x17006 + 6 * index, app, 0, addr)
+    view[0x20000:0x31000] = b'\xa5' * 0x11000
+    struct.pack_into('<II', view, 0x20000, 0x301, 0x10000)
+    view[0x31000:0x32000] = b'\x42' * 0x1000
+    for start, end in ((0, legacy_length), (legacy_length, last), (last, len(view))):
+        view[end - 1] = 0
+        view[end - 1] = (-sum(view[start:end])) & 0xFF
+    # Construct a source ROM with an IFR prefix and an EFI image. BIT table
+    # pointers retain their logical (EFI-stripped) addresses.
+    efi = bytearray(512)
+    struct.pack_into('<H', efi, 0, 0xAA55)
+    struct.pack_into('<H', efi, 0x18, 0x40)
+    efi[0x40:0x44] = b'PCIR'
+    struct.pack_into('<I', efi, 0x44, 0x282010DE)
+    struct.pack_into('<H', efi, 0x4A, 0x18)
+    struct.pack_into('<H', efi, 0x50, 1)
+    efi[0x54] = 3
+    efi[-1] = (-sum(efi)) & 0xFF
+    return prefix + bytes(view[:legacy_length]) + efi + bytes(view[legacy_length:])
+
+
 class RelocationScopeTests(unittest.TestCase):
+    def test_mobile_fwsec_relocation_preserves_production_and_fits_registry(self):
+        bank = synthetic_ada_mobile()
+        pins = recipe.derive_pins(bank, 0x200)
+        self.assertTrue(pins['mobile'])
+        self.assertEqual(pins['dest_tail'], 0x20000)
+        plan = recipe.plan_for(bank, pins)
+        payload = recipe.render(plan, bank)
+        proof = recipe.verify_payload(bank, payload, pins)
+        self.assertEqual(proof['host_parser_skip'], 0)
+        self.assertEqual(proof['gsp_bytes'], len(payload))
+        self.assertLessEqual(len(payload), recipe.RECEIVER_LIMIT)
+        self.assertTrue(proof['fwsec_dbg_reclaimed'])
+        self.assertEqual(payload[0x1700C:0x17012], bytes(6))
+        self.assertEqual(payload[0x17012:0x17018], plan['view'][0x17012:0x17018])
+        self.assertEqual(payload[0x31000:0x32000], plan['view'][0x31000:0x32000])
+        self.assertEqual(recipe.u32(payload, 0x428), 0x20000)
+        self.assertTrue(proof['checksums_zero'])
+
+    def test_mobile_fwsec_relocation_refuses_overlapping_slot(self):
+        bank = bytearray(synthetic_ada_mobile())
+        # Shorten the debug slot by moving the next Falcon descriptor into it.
+        production_pointer = 0x200 + 0x200 + 0x17012 + 2
+        struct.pack_into('<I', bank, production_pointer, 0x22000)
+        with self.assertRaises(recipe.RelocationError):
+            pins = recipe.derive_pins(bank, 0x200)
+            recipe.plan_for(bank, pins)
+
+
     def test_ordinary_normalization_and_editing_remain_unchanged(self):
         image = from_bytes(synthetic_rom(copies=2))
         before = normalize(image)

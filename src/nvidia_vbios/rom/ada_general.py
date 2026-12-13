@@ -36,9 +36,10 @@ def semantic_probes(source, plan, payload):
     image is reinserted in memory only, restoring the source logical-to-file mapping.
     """
     start, legacy_length = plan['pins']['legacy_start'], plan['legacy_length']
+    logical = payload[plan['host_skip']:]
     efi = source.efi
-    rebuilt = (payload[:start + legacy_length] + source.blob[efi['start']:efi['end']]
-               + payload[start + legacy_length:])
+    rebuilt = (source.blob[:start] + logical[:legacy_length] + source.blob[efi['start']:efi['end']]
+               + logical[legacy_length:])
     relocated = TableRom(rebuilt, '<relocated payload>', family='ada')
     result = {}
     for name in PROBES:
@@ -66,14 +67,13 @@ def relocate(bank_parser):
         proof['semantic_probes'] = semantic_probes(bank_parser, plan, payload)
     except recipe.LaptopDoesNotFit as exc:
         raise VbiosError('RELOCATION_DOES_NOT_FIT',
-                         'Ada laptop images are not supported yet: their laptop-only performance tables leave no '
-                         f'room to relocate the image under the {GSP_LIMIT}-byte GSP limit ({exc})') from exc
+                         f'this Ada laptop image cannot be relocated under the {GSP_LIMIT}-byte GSP limit: {exc}') from exc
     except recipe.DoesNotFit as exc:
         raise VbiosError('RELOCATION_DOES_NOT_FIT',
                          f'this Ada image cannot be relocated under the {GSP_LIMIT}-byte GSP limit: {exc}') from exc
     except (recipe.RelocationError, IndexError, KeyError, ValueError, struct.error) as exc:
         raise VbiosError('RELOCATION_VERIFICATION_FAILED',
                          f'experimental Ada relocation refused: {exc}') from exc
-    if len(payload) - bank_parser.legacy['start'] > GSP_LIMIT:
+    if len(payload) - proof['host_parser_skip'] > GSP_LIMIT:
         raise VbiosError('RELOCATION_DOES_NOT_FIT', 'relocated payload exceeds the GSP limit')
     return payload, proof

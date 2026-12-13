@@ -43,6 +43,13 @@ DEST_GAP = DEST_LOW - REVIEWED['reserved_zero_tables'][1]   # 0x16D7 kept free a
 DEST_ALIGN = 0x100                 # DEST_TAIL = DEST_LOW + R_LOW rounded up (0xB1FD -> 0xB200)
 LAPTOP_TABLE = 0xC8                # P pointer set on every Ada laptop image of the corpus, on no desktop one
 
+# Experimental GeForce mobile relocation layout, based on SimphiweGithub's
+# v2.3-ada-exp implementation (GPL-3.0), commit 2bc5e2d:
+# https://github.com/SimphiweGithub/Nvidia-RTX-Mobile-210MHz-Fix/commit/2bc5e2d5417c2a728617991dab2084d29608ef39
+ADA_MOBILE_DEVICES = frozenset((0x2717, 0x2757, 0x27A0, 0x27E0, 0x2820,
+                               0x2860, 0x28A0, 0x28A1, 0x28E0, 0x28E1))
+MOBILE_TOKEN_MINIMUMS = {'P': 0xEC, 'C': 4, 'M': 9, 'p': 4, 'i': 0x6E}
+
 # Pointer fields (token, byte offsets). Every other 32-bit value was classified.
 POINTER_FIELDS = {
     'P': ('all', 2, 252), 'C': ('all', 2, 44), 'M': ('from5', 2, 41),
@@ -130,6 +137,8 @@ def parse_bit(view, legacy_length):
     if at < 0 or view.find(b'\xff\xb8BIT\x00', at + 1, legacy_length) >= 0:
         raise RelocationError('expected exactly one BIT header in the legacy image')
     hs, ts, count = view[at + 8:at + 11]
+    if hs < 12 or ts < 6 or at + hs + count * ts > legacy_length:
+        raise RelocationError('BIT token directory exceeds the legacy image')
     tokens = {}
     for k in range(count):
         tid, version, size, ptr = struct.unpack_from('<BBHH', view, at + hs + k * ts)
@@ -137,12 +146,20 @@ def parse_bit(view, legacy_length):
     return at, tokens
 
 
-def pointer_sites(tokens):
+def pointer_sites(tokens, legacy_length=None):
     sites = {}
     for tid, (offsets, version, size) in POINTER_FIELDS.items():
         token = tokens.get(tid)
-        if not token or token['version'] != version or token['size'] != size:
+        if not token or token['version'] != version:
             raise RelocationError(f'BIT token {tid} differs from the reviewed layout')
+        if legacy_length is None:
+            if token['size'] != size:
+                raise RelocationError(f'BIT token {tid} differs from the reviewed layout')
+        else:
+            size = token['size']
+            if (size < MOBILE_TOKEN_MINIMUMS[tid] or (tid == 'p' and size != 4)
+                    or not token['data'] or token['data'] + size > legacy_length):
+                raise RelocationError(f'BIT token {tid} has an invalid Ada mobile layout')
         if offsets == 'all':
             offsets = range(0, size - 3, 4)
         elif offsets == 'from5':
@@ -160,6 +177,10 @@ def derive_regions(view, tokens, expected=None):
         return u32(view, p + off)
 
     rammap, tweak, vfe, after_vfe, before_vfe = ptr(0x04), ptr(0x08), ptr(0x20), ptr(0x28), ptr(0xE8)
+    if not (0 < rammap < tweak < vfe < after_vfe < len(view)
+            and rammap + 6 <= len(view) and 0 < before_vfe < vfe
+            and before_vfe + 4 <= len(view) and vfe + 8 <= len(view)):
+        raise RelocationError('invalid Ada performance table boundaries')
     if view[rammap] != 0x11:
         raise RelocationError('memory clock table version differs')
     hdr, length, ssz, snr, cnt = view[rammap + 1:rammap + 6]
@@ -174,8 +195,10 @@ def derive_regions(view, tokens, expected=None):
         raise RelocationError('VFE region is not a whole number of entries')
     end = len(view) - 1                      # last byte of the final image is its checksum
     content_end = end
-    while view[content_end - 1] == 0xFF:
+    while content_end > after_vfe and view[content_end - 1] == 0xFF:
         content_end -= 1
+    if content_end <= after_vfe:
+        raise RelocationError('missing Ada performance table tail')
     regions = dict(r_low=(tweak, vfe), vfe=(vfe, after_vfe), r_tail=(after_vfe, content_end))
     for name, value in regions.items():
         if expected is not None and value != expected[name]:
@@ -193,13 +216,14 @@ def scan_references(view, sites, lo, hi):
     return found
 
 
-def classify(view, sites, tokens, found, regions):
+def classify(view, sites, tokens, found, regions, ucode=None):
     """Reject any unexplained reference to a structure start or region boundary."""
     starts = {u32(view, s) for s in sites} - {0}
     boundaries = {a for pair in regions.values() for a in pair}
-    falcon = u32(view, tokens['p']['data'])
-    descriptors = [u32(view, falcon + 6 + k * 6 + 2) for k in range(view[falcon + 3])]
-    ucode = (min(d for d in descriptors if d), min(s for s in starts if s > max(descriptors)))
+    if ucode is None:
+        falcon = u32(view, tokens['p']['data'])
+        descriptors = [u32(view, falcon + 6 + k * 6 + 2) for k in range(view[falcon + 3])]
+        ucode = (min(d for d in descriptors if d), min(s for s in starts if s > max(descriptors)))
     suspicious, counts = [], dict(ucode_body=0, mid_structure=0)
     for at, value in found:
         if ucode[0] <= at < ucode[1]:
@@ -264,6 +288,60 @@ def reviewed_pins(bank):
                 scan_digest=pinned_scan, probes=(tgp_expected, rel_expected))
 
 
+def mobile_fwsec_layout(view, tokens, sites, regions, legacy_length):
+    """Locate and bound the experimental FWSEC_DBG destination from BIT[p].
+
+    Production-fused retail Ada uses FWSEC_PROD (0x85), not FWSEC_DBG (0x45).
+    Require both descriptors, preserve all other Falcon entries and constrain
+    the reclaimed slot to the space ending at the next Falcon descriptor.
+    This is an offline layout check, not a live driver acceptance test.
+    """
+    moved_start = regions['r_low'][0]
+    falcon = u32(view, tokens['p']['data'])
+    if not 0 < falcon <= moved_start - 6:
+        raise RelocationError('invalid BIT[p] Falcon table pointer')
+    header_size, entry_size, count = view[falcon + 1:falcon + 4]
+    table_end = falcon + header_size + entry_size * count
+    if header_size < 6 or entry_size < 6 or not 0 < count <= 64 or table_end > moved_start:
+        raise RelocationError('invalid BIT[p] Falcon table layout')
+    apps, descriptors = {}, []
+    for index in range(count):
+        entry = falcon + header_size + index * entry_size
+        app_id, descriptor = view[entry], u32(view, entry + 2)
+        if app_id and descriptor:
+            if not 0 < descriptor < moved_start:
+                raise RelocationError('Falcon descriptor lies outside the retained firmware area')
+            descriptors.append(descriptor)
+        if app_id in (0x45, 0x85):
+            if app_id in apps or not descriptor:
+                raise RelocationError('duplicate or missing FWSEC descriptor')
+            apps[app_id] = (entry, descriptor)
+    if set(apps) != {0x45, 0x85}:
+        raise RelocationError('expected distinct FWSEC_DBG and FWSEC_PROD descriptors')
+    debug_entry, debug_start = apps[0x45]
+    production_entry, production_start = apps[0x85]
+    targets = {u32(view, site) for site in sites}
+    ucode_end = min((target for target in targets if target > max(descriptors)), default=moved_start)
+    debug_end = min((target for target in descriptors if target > debug_start), default=0)
+    production_end = min((target for target in descriptors if target > production_start), default=ucode_end)
+    if not (legacy_length <= debug_start < debug_end <= min(RECEIVER_LIMIT, moved_start)
+            and legacy_length <= production_start < production_end <= moved_start
+            and debug_start + 0x2C <= debug_end
+            and descriptors.count(debug_start) == 1):
+        raise RelocationError('invalid FWSEC descriptor bounds')
+    header, stored = u32(view, debug_start), u32(view, debug_start + 4)
+    if not header & 1 or (header >> 8) & 0xFF != 3 or debug_start + 0x2C + stored > debug_end:
+        raise RelocationError('FWSEC_DBG is not a bounded version-3 Falcon descriptor')
+    if (falcon < debug_end and debug_start < table_end
+            or production_start < debug_end and debug_start < production_end):
+        raise RelocationError('FWSEC_DBG overlaps retained Falcon data')
+    return dict(slot=(debug_start, debug_end),
+                entry=(debug_entry, debug_entry + entry_size),
+                production=(production_start, production_end),
+                production_entry=(production_entry, production_entry + entry_size),
+                descriptors=descriptors, ucode=(min(descriptors), ucode_end))
+
+
 def derive_pins(bank, legacy_start):
     """Experimental (ada-relocated-v2): derive every layout fact from this bank alone.
 
@@ -277,8 +355,12 @@ def derive_pins(bank, legacy_start):
     if [i['type'] for i in images] != CHAIN_TYPES:
         raise RelocationError('chain is not legacy + EFI + two NPDS images')
     view, _, legacy_length = logical_view(bank, images)
+    pci_id = u32(bank, images[0]['ds'] + 4)
+    if pci_id & 0xFFFF != 0x10DE:
+        raise RelocationError('legacy image is not an NVIDIA image')
+    mobile = pci_id >> 16 in ADA_MOBILE_DEVICES and len(view) > RECEIVER_LIMIT
     _, tokens = parse_bit(view, legacy_length)
-    sites = pointer_sites(tokens)
+    sites = pointer_sites(tokens, legacy_length if mobile else None)
     regions = derive_regions(view, tokens)
     targets = sorted({u32(view, s) for s, name in sites.items() if name.startswith('M+')})
     zero_tables = [t for t in targets if 0 < t < legacy_length and view[t] == 0]
@@ -293,17 +375,18 @@ def derive_pins(bank, legacy_start):
     dest_low = reserved[-1] + DEST_GAP
     low_size = regions['r_low'][1] - regions['r_low'][0]
     dest_tail = -(-(dest_low + low_size) // DEST_ALIGN) * DEST_ALIGN
-    pci_id = u32(bank, images[0]['ds'] + 4)
-    if pci_id & 0xFFFF != 0x10DE:
-        raise RelocationError('legacy image is not an NVIDIA image')
+    fwsec = mobile_fwsec_layout(view, tokens, sites, regions, legacy_length) if mobile else None
+    if fwsec is not None:
+        dest_tail = fwsec['slot'][0]
     return dict(label='layout derived from this image (experimental)', general=True,
+                mobile=mobile, fwsec=fwsec,
                 legacy_start=legacy_start, pci_id=pci_id, regions=regions, zero_area=(zero0, zero1),
                 reserved_zero_tables=(reserved[0], reserved[-1]), dest_low=dest_low, dest_tail=dest_tail,
                 tail_pad=min(TAIL_PAD_COPY, len(view) - 1 - regions['r_tail'][1]),
                 scan_digest=None, probes=None)
 
 
-def general_checks(view, tokens, sites, regions, ucode, legacy_length, npds_length, windows):
+def general_checks(view, tokens, sites, regions, ucode, legacy_length, npds_length, windows, descriptors=None):
     """Evidence that replaces the reviewed scan digest when the pins are derived.
 
     Refuses referenced data inside a destination window, a falcon ucode descriptor in
@@ -317,8 +400,10 @@ def general_checks(view, tokens, sites, regions, ucode, legacy_length, npds_leng
     inside = sorted(t for t in referenced if any(a <= t < b for a, b in windows))
     if inside:
         raise RelocationError(f'destination windows hold referenced data at {[hex(t) for t in inside]}')
-    falcon = u32(view, tokens['p']['data'])
-    if any(lo <= u32(view, falcon + 6 + k * 6 + 2) < hi for k in range(view[falcon + 3])):
+    if descriptors is None:
+        falcon = u32(view, tokens['p']['data'])
+        descriptors = [u32(view, falcon + 6 + k * 6 + 2) for k in range(view[falcon + 3])]
+    if any(lo <= descriptor < hi for descriptor in descriptors):
         raise RelocationError('a falcon ucode descriptor points into a moved region')
     starts = {t for t in pointers | {a for pair in regions.values() for a in pair} if lo <= t < hi}
     directory, unexplained = 0, []
@@ -371,16 +456,29 @@ def plan_for(bank, pins=None):
         raise RelocationError('chain is not legacy + EFI + two NPDS images')
     view, bias, legacy_length = logical_view(bank, images)
     bit_at, tokens = parse_bit(view, legacy_length)
-    sites = pointer_sites(tokens)
+    mobile = pins.get('mobile', False)
+    sites = pointer_sites(tokens, legacy_length if mobile else None)
     regions = derive_regions(view, tokens, pins['regions'])
+    fwsec = mobile_fwsec_layout(view, tokens, sites, regions, legacy_length) if mobile else None
+    if fwsec != pins.get('fwsec'):
+        raise RelocationError('FWSEC layout differs from the derived plan')
 
     low, vfe = regions['r_low'], regions['vfe']
     tail = (regions['r_tail'][0], regions['r_tail'][1] + pins['tail_pad'])
     zero0, zero1 = pins['zero_area']
     dest_low, dest_tail = pins['dest_low'], pins['dest_tail']
     windows = ((dest_low, dest_low + low[1] - low[0]), (dest_tail, dest_tail + tail[1] - tail[0]))
-    if not (pins['reserved_zero_tables'][1] < dest_low and windows[0][1] <= dest_tail
-            and windows[1][1] <= zero1 - DEST_END_MARGIN):
+    if fwsec is not None:
+        if not (pins['reserved_zero_tables'][1] < dest_low
+                and windows[0][1] <= zero1 - DEST_END_MARGIN):
+            raise LaptopDoesNotFit('r_low does not fit the legacy zero area')
+        if dest_tail != fwsec['slot'][0] or windows[1][1] > fwsec['slot'][1]:
+            raise LaptopDoesNotFit('r_tail does not fit the FWSEC_DBG slot')
+        if any(a < fwsec['entry'][1] and fwsec['entry'][0] < b
+               for a, b in (windows[0], fwsec['slot'])):
+            raise RelocationError('FWSEC_DBG table entry overlaps a relocation destination')
+    elif not (pins['reserved_zero_tables'][1] < dest_low and windows[0][1] <= dest_tail
+              and windows[1][1] <= zero1 - DEST_END_MARGIN):
         kind = LaptopDoesNotFit if u32(view, tokens['P']['data'] + LAPTOP_TABLE) else DoesNotFit
         raise kind(f'destinations do not fit the zero area: {low[1] - low[0] + tail[1] - tail[0]} bytes '
                    f'of tables must move, {zero1 - DEST_END_MARGIN - dest_low} free bytes are available')
@@ -394,15 +492,26 @@ def plan_for(bank, pins=None):
     new_end = last_logical + -(-(vfe_end + 1 - last_logical) // 512) * 512
     if new_end > RECEIVER_LIMIT:
         raise DoesNotFit(f'relocated chain still exceeds the receiver: {new_end:#x}')
+    if fwsec is not None:
+        if not last_logical < low[0] < vfe_end < new_end <= len(view):
+            raise RelocationError('invalid relocated final NPDS boundaries')
+        # The reviewed mobile layout retains the first NPDS directory image.
+        for start, end in (fwsec['slot'], fwsec['entry']):
+            if not (0 <= start < end < legacy_length or last_logical < start < end <= low[0]):
+                raise RelocationError('FWSEC_DBG destination crosses a retained image boundary')
 
     moved = (low[0], regions['r_tail'][1])
-    scan = classify(view, sites, tokens, scan_references(view, sites, *moved), regions)
+    scan = classify(view, sites, tokens, scan_references(view, sites, *moved), regions,
+                    fwsec['ucode'] if fwsec is not None else None)
     if scan['suspicious']:
         raise RelocationError(f'unexplained references to moved structures: {scan["suspicious"]}')
     if pins['scan_digest'] is not None and scan['digest'] != pins['scan_digest']:
         raise RelocationError('reference scan differs from the reviewed result')
+    audit_windows = (windows[0], fwsec['slot']) if fwsec is not None else windows
     general = (general_checks(view, tokens, sites, regions, scan['ucode_area'], legacy_length,
-                              images[2]['length'], windows) if pins['general'] else None)
+                              images[2]['length'], audit_windows,
+                              fwsec['descriptors'] if fwsec is not None else None)
+               if pins['general'] else None)
     updates, labels = {}, {}
     for site, name in sorted(sites.items()):
         old = u32(view, site)
@@ -416,17 +525,22 @@ def plan_for(bank, pins=None):
                 tokens=tokens, sites=sites, regions=regions, scan=scan, general=general, tail_copy=tail,
                 vfe_end=vfe_end, last_logical=last_logical, new_end=new_end,
                 npds_length=images[2]['length'], blocks=(new_end - last_logical) // 512,
+                fwsec=fwsec, host_skip=0 if fwsec is not None else pins['legacy_start'],
                 ds=last['ds'] - last['start'] + last_logical,
                 npde=last['npde'] - last['start'] + last_logical,
                 updates=updates, labels=labels)
 
 
 def render(plan, bank):
-    """Build the payload: IFR prefix + relocated legacy/NPDS chain."""
+    """Build the relocated legacy/NPDS chain (mobile: omit the IFR prefix too)."""
     view, pins = plan['view'], plan['pins']
     low, vfe, tail = plan['regions']['r_low'], plan['regions']['vfe'], plan['tail_copy']
     dest_low, dest_tail = pins['dest_low'], pins['dest_tail']
     new = bytearray(view)
+    fwsec = plan['fwsec']
+    if fwsec is not None:
+        start, end = fwsec['slot']
+        new[start:end] = b'\xff' * (end - start)
     new[dest_low:dest_low + low[1] - low[0]] = view[low[0]:low[1]]
     new[dest_tail:dest_tail + tail[1] - tail[0]] = view[tail[0]:tail[1]]
     new[low[0]:plan['vfe_end']] = view[vfe[0]:vfe[1]]
@@ -434,19 +548,23 @@ def render(plan, bank):
     new[plan['vfe_end']:plan['new_end']] = b'\xff' * (plan['new_end'] - plan['vfe_end'])
     for site, value in plan['updates'].items():
         struct.pack_into('<I', new, site, value)
+    if fwsec is not None:
+        start, end = fwsec['entry']
+        new[start:end] = b'\0' * (end - start)
     # Final NPDS image lengths: PCI data structure and PCI data extension.
     struct.pack_into('<H', new, plan['ds'] + 0x10, plan['blocks'])
     struct.pack_into('<H', new, plan['npde'] + 0x08, plan['blocks'])
     for start, end in ((0, plan['legacy_length']), (plan['last_logical'], plan['new_end'])):
         new[end - 1] = 0
         new[end - 1] = (-sum(new[start:end])) & 0xFF
-    return bank[:pins['legacy_start']] + bytes(new)
+    return bank[:plan['host_skip']] + bytes(new)
 
 
 def verify_payload(bank, payload, pins=None):
     """Check a payload against a freshly derived plan, accounting for every byte."""
     plan = plan_for(bank, pins)
-    pins, legacy_start = plan['pins'], plan['pins']['legacy_start']
+    pins, legacy_start = plan['pins'], plan['host_skip']
+    fwsec = plan['fwsec']
     view, legacy_length = plan['view'], plan['legacy_length']
     low, vfe, tail = plan['regions']['r_low'], plan['regions']['vfe'], plan['tail_copy']
     vfe_end, new_end = plan['vfe_end'], plan['new_end']
@@ -461,6 +579,8 @@ def verify_payload(bank, payload, pins=None):
             fixed[site + k] = byte
     for field in (plan['ds'] + 0x10, plan['npde'] + 0x08):
         fixed[field], fixed[field + 1] = plan['blocks'] & 0xFF, plan['blocks'] >> 8
+    if fwsec is not None:
+        fixed.update((site, 0) for site in range(*fwsec['entry']))
     checksum_bytes = {legacy_length - 1, new_end - 1}       # validated by the image sums below
     low_dest = (pins['dest_low'], pins['dest_low'] + low[1] - low[0])
     tail_dest = (pins['dest_tail'], pins['dest_tail'] + tail[1] - tail[0])
@@ -474,6 +594,8 @@ def verify_payload(bank, payload, pins=None):
             expected = view[low[0] + i - low_dest[0]]
         elif tail_dest[0] <= i < tail_dest[1]:
             expected = view[tail[0] + i - tail_dest[0]]
+        elif fwsec is not None and fwsec['slot'][0] <= i < fwsec['slot'][1]:
+            expected = 0xFF
         elif low[0] <= i < vfe_end:
             expected = view[vfe[0] + i - low[0]]
         elif i >= vfe_end:
@@ -516,9 +638,23 @@ def verify_payload(bank, payload, pins=None):
             continue
         span = (next(e for e in ends if e > old) - old) if moved_lo <= old < moved_hi else 0x100
         target = u32(new, site)
-        if new[target:target + span] != view[old:old + span]:
-            raise RelocationError(f'pointer at {site:#x} does not resolve to the same bytes')
+        expected = view[old:old + span]
+        if fwsec is not None:
+            # BIT[p] still addresses the Falcon table, with the intentionally
+            # removed debug entry zeroed. All other referenced bytes must match.
+            entry0, entry1 = fwsec['entry']
+            start, end = max(old, entry0), min(old + len(expected), entry1)
+            if start < end:
+                expected = (expected[:start - old] + bytes(end - start) + expected[end - old:])
+        if new[target:target + span] != expected:
+            raise RelocationError(f'pointer at {site:#x} does not resolve to the expected bytes')
         checked += 1
+    if fwsec is not None:
+        if len(payload) > RECEIVER_LIMIT:
+            raise RelocationError('mobile payload exceeds the registry receiver limit')
+        for start, end in (fwsec['production_entry'], fwsec['production']):
+            if new[start:end] != view[start:end]:
+                raise RelocationError('FWSEC_PROD changed during relocation')
     tgp = rel = None
     if pins['probes'] is not None:
         p = plan['tokens']['P']['data']
@@ -532,4 +668,5 @@ def verify_payload(bank, payload, pins=None):
                 checksums_zero=True, host_parser_skip=legacy_start, bit_unique=True,
                 pointer_fields_checked=checked, pointer_fields_updated=len(plan['updates']),
                 tgp_max_mw=tgp, nvvdd_rel_max_uv=rel, gsp_bytes=new_end,
-                preexisting_signatures_tolerated=tolerated, general=plan['general'])
+                preexisting_signatures_tolerated=tolerated, general=plan['general'],
+                fwsec_dbg_reclaimed=fwsec is not None)
