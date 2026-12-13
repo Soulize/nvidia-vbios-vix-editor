@@ -279,7 +279,7 @@ RUNTIME_LIMIT_FAMILIES = ('turing', 'ampere')
 
 
 class TableRom:
-    def __init__(self, blob, name='<memory>', *, family='ada', allow_ada_mobile_efi_less=False):
+    def __init__(self, blob, name='<memory>', *, family='ada', allow_ada_mobile_efi_less=True):
         self.family = family
         self.blob, self.name = bytes(blob), str(name)
         self.pci_images, self.extended_images, issues = scan_images(self.blob)
@@ -292,7 +292,7 @@ class TableRom:
         identities = {(c[0]['vendor'], c[0]['device']) for c in self.chains}
         if len(identities) != 1:
             raise FormatError('archive contains different legacy PCI identities')
-        # Ampere chains may lack the EFI image (laptop and headless dumps).
+        # Laptop and headless chains may lack an EFI image.
         self.legacy = self.chains[0][0]
         self.efi = self.chains[0][1] if self.chains[0][1]['type'] == 3 else None
         self.chain_end = self.chains[0][-1]['end']

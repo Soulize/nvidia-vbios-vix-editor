@@ -140,6 +140,9 @@ class RelocationScopeTests(unittest.TestCase):
         bank = synthetic_ada_mobile(include_efi=False, npds_lengths=(0x25000, 0x2000),
                                     adjacent_pointer=True)
         image = from_bytes(bank)
+        self.assertIsNone(backend(image).efi)
+        self.assertTrue(inspect_image(image)['integrity']['valid'])
+        self.assertEqual(normalize(image).blob, bank)
         result = normalize(image, representation=G.REPRESENTATION)
         pins = recipe.derive_pins(bank, 0x200)
         proof = recipe.verify_payload(bank, result.blob, pins)

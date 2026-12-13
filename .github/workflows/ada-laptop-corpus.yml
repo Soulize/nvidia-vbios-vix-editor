@@ -25,6 +25,9 @@ jobs:
           import pathlib
           import urllib.request
           import traceback
+          import tempfile
+          from decimal import Decimal
+          from nvidia_vbios.gui.controller import open_document, stage_document, save_document
           from nvidia_vbios.rom import from_bytes, normalize
           from nvidia_vbios.rom.image import backend, metadata
           from nvidia_vbios.rom import ada_general as general, _ada_relocation as recipe
@@ -125,6 +128,36 @@ jobs:
                           first_diff = next((offset for offset, (a, b) in enumerate(zip(original_output, output.blob)) if a != b), None)
                           result['reference_first_diff'] = first_diff
                           raise ValueError('output differs from original C relocator')
+                  # Exercise the editor's normal GUI controller path on the actual ROM.
+                  with tempfile.TemporaryDirectory() as temp:
+                      path = pathlib.Path(temp) / 'source.rom'
+                      path.write_bytes(blob)
+                      document = open_document(path)
+                      result['gui_edit_supported'] = document.report['capabilities']['edit']['status']
+                      assert result['gui_edit_supported'] == 'supported'
+                      field = next(f for f in document.report['fields'] if f['key'] == 'power_min_w')
+                      assert field['editable']
+                      current = Decimal(str(field['current']))
+                      minimum = Decimal(str(field['bounds']['minimum']))
+                      maximum = Decimal(str(field['bounds']['maximum']))
+                      target = current - 1 if current - 1 >= minimum else current + 1
+                      assert minimum <= target <= maximum and target != current
+                      staged = stage_document(document, {'power_min_w': str(target)})
+                      saved = save_document(staged, pathlib.Path(temp) / 'edited.rom')
+                      loader = saved.last_saved['loader']
+                      if 'error' in loader:
+                          raise ValueError('GUI export: ' + loader['error'])
+                      gui_blob = pathlib.Path(loader['output']).read_bytes()
+                      edited_parser = backend(staged.proposal.image)
+                      edited_bank = edited_parser.override_blob()
+                      edited_parser = backend(from_bytes(edited_bank))
+                      _, edited_view, _, edited_legacy_size, _, _ = recipe.source_layout(edited_bank, edited_parser.legacy['start'])
+                      result['gui_edit_field'] = 'power_min_w'
+                      result['gui_edit_before'] = str(current)
+                      result['gui_edit_after'] = str(target)
+                      result['gui_loader_bytes'] = len(gui_blob)
+                      result['gui_reference_c_identical'] = gui_blob == reference_output(edited_view, edited_legacy_size)
+                      assert result['gui_reference_c_identical']
                   result['status'] = 'pass'
               except Exception as exc:
                   result['status'] = 'fail'
