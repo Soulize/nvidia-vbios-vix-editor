@@ -16,6 +16,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Relocation regression tests
+        run: python -m unittest discover -s tests -p test_ada_relocated.py -v
       - name: Test public ROMs with the actual editor
         run: |
           python - <<'PY'
@@ -61,9 +63,17 @@ jobs:
                   if len(view) > recipe.RECEIVER_LIMIT:
                       pins = recipe.derive_pins(bank, bank_parser.legacy['start'])
                       plan = recipe.plan_for(bank, pins)
-                      result['fwsec_prod_preserved'] = all(output.blob[a:b] == view[a:b]
-                                                          for a, b in (plan['fwsec']['production'], plan['fwsec']['production_entry']))
+                      fwsec = plan['fwsec']
+                      a, b = fwsec['production_entry']
+                      c, d = fwsec['production_entry_out']
+                      start, end = fwsec['production']
+                      result['fwsec_prod_preserved'] = output.blob[c:d] == view[a:b] and output.blob[start:end] == view[start:end]
                       assert result['fwsec_prod_preserved']
+                      a, b = fwsec['entry_out']
+                      result['fwsec_dbg_entry_cleared'] = not any(output.blob[a:b])
+                      assert result['fwsec_dbg_entry_cleared']
+                      result['falcon_source'] = hex(fwsec['table'][0])
+                      result['falcon_relocated'] = hex(fwsec['table_out'][0])
                       result['r_low_bytes'] = plan['regions']['r_low'][1] - plan['regions']['r_low'][0]
                       result['r_tail_bytes'] = plan['tail_copy'][1] - plan['tail_copy'][0]
                       result['fwsec_dbg_capacity'] = plan['fwsec']['slot'][1] - plan['fwsec']['slot'][0]

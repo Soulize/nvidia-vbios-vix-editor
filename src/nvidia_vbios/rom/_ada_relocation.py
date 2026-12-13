@@ -329,11 +329,12 @@ def mobile_fwsec_layout(view, tokens, sites, regions, legacy_length):
     """
     moved_start = regions['r_low'][0]
     falcon = u32(view, tokens['p']['data'])
-    if not 0 < falcon <= moved_start - 6:
+    # The Falcon directory itself may be among the performance tables that move.
+    if not 0 < falcon <= len(view) - 6:
         raise RelocationError('invalid BIT[p] Falcon table pointer')
     header_size, entry_size, count = view[falcon + 1:falcon + 4]
     table_end = falcon + header_size + entry_size * count
-    if header_size < 6 or entry_size < 6 or not 0 < count <= 64 or table_end > moved_start:
+    if header_size < 6 or entry_size < 6 or not 0 < count <= 64 or table_end > len(view) - 1:
         raise RelocationError('invalid BIT[p] Falcon table layout')
     apps, descriptors = {}, []
     for index in range(count):
@@ -366,7 +367,7 @@ def mobile_fwsec_layout(view, tokens, sites, regions, legacy_length):
     if (falcon < debug_end and debug_start < table_end
             or production_start < debug_end and debug_start < production_end):
         raise RelocationError('FWSEC_DBG overlaps retained Falcon data')
-    return dict(slot=(debug_start, debug_end),
+    return dict(slot=(debug_start, debug_end), table=(falcon, table_end),
                 entry=(debug_entry, debug_entry + entry_size),
                 production=(production_start, production_end),
                 production_entry=(production_entry, production_entry + entry_size),
@@ -500,9 +501,9 @@ def plan_for(bank, pins=None):
             raise LaptopDoesNotFit('r_low does not fit the legacy zero area')
         if dest_tail != fwsec['slot'][0] or windows[1][1] > fwsec['slot'][1]:
             raise LaptopDoesNotFit('r_tail does not fit the FWSEC_DBG slot')
-        if any(a < fwsec['entry'][1] and fwsec['entry'][0] < b
-               for a, b in (windows[0], fwsec['slot'])):
-            raise RelocationError('FWSEC_DBG table entry overlaps a relocation destination')
+        table_start, table_end = fwsec['table']
+        if any(a < table_end and table_start < b for a, b in (windows[0], fwsec['slot'])):
+            raise RelocationError('source Falcon table overlaps a relocation destination')
     elif not (pins['reserved_zero_tables'][1] < dest_low and windows[0][1] <= dest_tail
               and windows[1][1] <= zero1 - DEST_END_MARGIN):
         kind = LaptopDoesNotFit if u32(view, tokens['P']['data'] + LAPTOP_TABLE) else DoesNotFit
@@ -524,12 +525,26 @@ def plan_for(bank, pins=None):
         last_body, _ = image_body_bounds(view, last)
         if not last_body <= low[0] < vfe_end < new_end <= len(view):
             raise RelocationError('invalid relocated final NPDS boundaries')
-        # The debug slot and its directory entry may be in any retained image.
-        # Neither may overwrite an image header, checksum or relocated VFE data.
+        # The reclaimed firmware slot must lie in retained image data.
+        # The source Falcon directory can instead reside in a moved region.
         bodies = [image_body_bounds(view, image) for image in logical_images]
-        for start, end in (fwsec['slot'], fwsec['entry']):
-            if not any(body <= start < end <= min(limit, low[0]) for body, limit in bodies):
-                raise RelocationError('FWSEC_DBG destination overlaps an image boundary or metadata')
+        start, end = fwsec['slot']
+        if not any(body <= start < end <= min(limit, low[0]) for body, limit in bodies):
+            raise RelocationError('FWSEC_DBG destination overlaps an image boundary or metadata')
+        table_start, table_end = fwsec['table']
+        if not any(body <= table_start < table_end <= limit for body, limit in bodies):
+            raise RelocationError('Falcon table crosses a source image boundary')
+        if not (table_end <= low[0] or any(
+                a <= table_start < table_end <= b for a, b in regions.values())):
+            raise RelocationError('Falcon table crosses a relocation region boundary')
+        relocated_table = relocate_address(table_start, regions, dest_low, dest_tail)
+        table_delta = relocated_table - table_start
+        if not 0 < relocated_table < table_end + table_delta <= new_end - 1:
+            raise RelocationError('relocated Falcon table lies outside the output')
+        # Use the relocated BIT[p] directory offsets for both Falcon entries.
+        fwsec = dict(fwsec, table_out=(relocated_table, table_end + table_delta),
+                     entry_out=tuple(at + table_delta for at in fwsec['entry']),
+                     production_entry_out=tuple(at + table_delta for at in fwsec['production_entry']))
 
     moved = (low[0], regions['r_tail'][1])
     scan = classify(view, sites, tokens, scan_references(view, sites, *moved), regions,
@@ -584,7 +599,15 @@ def render(plan, bank):
     for site, value in plan['updates'].items():
         struct.pack_into('<I', new, site, value)
     if fwsec is not None:
-        start, end = fwsec['entry']
+        if u32(new, plan['tokens']['p']['data']) != fwsec['table_out'][0]:
+            raise RelocationError('relocated BIT[p] does not address the Falcon table')
+        for original, relocated in ((fwsec['entry'], fwsec['entry_out']),
+                                    (fwsec['production_entry'], fwsec['production_entry_out'])):
+            a, b = original
+            c, d = relocated
+            if new[c:d] != view[a:b]:
+                raise RelocationError('post-move Falcon entry verification failed')
+        start, end = fwsec['entry_out']
         new[start:end] = b'\0' * (end - start)
     # Final NPDS image lengths: PCI data structure and PCI data extension.
     struct.pack_into('<H', new, plan['ds'] + 0x10, plan['blocks'])
@@ -615,7 +638,7 @@ def verify_payload(bank, payload, pins=None):
     for field in (plan['ds'] + 0x10, plan['npde'] + 0x08):
         fixed[field], fixed[field + 1] = plan['blocks'] & 0xFF, plan['blocks'] >> 8
     if fwsec is not None:
-        fixed.update((site, 0) for site in range(*fwsec['entry']))
+        fixed.update((site, 0) for site in range(*fwsec['entry_out']))
     checksum_bytes = {end - 1 for _, end in plan['checksum_ranges']}  # validated by the image sums below
     low_dest = (pins['dest_low'], pins['dest_low'] + low[1] - low[0])
     tail_dest = (pins['dest_tail'], pins['dest_tail'] + tail[1] - tail[0])
@@ -681,15 +704,25 @@ def verify_payload(bank, payload, pins=None):
             continue
         span = (next(e for e in ends if e > old) - old) if moved_lo <= old < moved_hi else 0x100
         expected = view[old:old + span]
+        if fwsec is not None:
+            # A moved table span may include the intentionally cleared debug entry.
+            a, b = fwsec['entry']
+            start, end = max(old, a), min(old + len(expected), b)
+            if start < end:
+                expected = expected[:start - old] + bytes(end - start) + expected[end - old:]
         if new[target:target + span] != expected:
             raise RelocationError(f'pointer at {site:#x} does not resolve to the expected bytes')
         checked += 1
     if fwsec is not None:
         if len(payload) > RECEIVER_LIMIT:
             raise RelocationError('mobile payload exceeds the registry receiver limit')
-        for start, end in (fwsec['production_entry'], fwsec['production']):
-            if new[start:end] != view[start:end]:
-                raise RelocationError('FWSEC_PROD changed during relocation')
+        if u32(new, plan['tokens']['p']['data']) != fwsec['table_out'][0]:
+            raise RelocationError('relocated BIT[p] does not address the Falcon table')
+        a, b = fwsec['production_entry']
+        c, d = fwsec['production_entry_out']
+        start, end = fwsec['production']
+        if new[c:d] != view[a:b] or new[start:end] != view[start:end]:
+            raise RelocationError('FWSEC_PROD changed during relocation')
     tgp = rel = None
     if pins['probes'] is not None:
         p = plan['tokens']['P']['data']
